@@ -1,0 +1,262 @@
+(ns homevideo.worker
+  "The work, on the share's homevideo folder:
+
+    inbox/<sha256>/     disc copies from homevideo-ingest (disc.iso or
+                        disc.bin + disc.cue, disc.json, rip.log, ...)
+    videos/<short id>/  what this makes: one MP4 per recording, and
+                        clips.json saying what each is and where it went
+    done/<sha256>       empty: this disc is finished (the rippers and the
+                        ingest service won't take it again)
+    failed/<sha256>/    a disc that couldn't be processed, with error.txt;
+                        move it back to inbox/ to try again
+
+  Each pass encodes every disc in the inbox, oldest first, then uploads
+  anything encoded and not yet in Immich. A disc's image is deleted once
+  its clips are written: the original discs are the archive. The MP4s
+  stay as a second copy of what is in Immich."
+  (:require [clojure.data.json :as json]
+            [clojure.java.io :as io]
+            [clojure.string :as str]
+            [homevideo.disc :as disc]
+            [homevideo.encode :as encode]
+            [homevideo.immich :as immich]
+            [homevideo.iso :as iso]
+            [homevideo.log :as log])
+  (:import [java.io File]
+           [java.nio.file Files StandardCopyOption]
+           [java.time Instant OffsetDateTime ZoneOffset]))
+
+(defn- dir [config sub] (io/file (:root config) sub))
+
+(defn- move! [^File from ^File to]
+  (Files/move (.toPath from) (.toPath to)
+              (into-array StandardCopyOption [StandardCopyOption/ATOMIC_MOVE])))
+
+(defn delete-tree! [^File f]
+  (when (.exists f)
+    (when (.isDirectory f)
+      (doseq [c (.listFiles f)] (delete-tree! c)))
+    (.delete f)))
+
+(defn read-json [f]
+  (json/read-str (slurp f) :key-fn keyword))
+
+(defn write-json!
+  "Write `data` to `file` atomically (a reader never sees half of it)."
+  [^File file data]
+  (let [tmp (io/file (.getParentFile file) (str "." (.getName file) ".tmp"))]
+    (spit tmp (with-out-str (json/pprint data :escape-unicode false :escape-slash false)))
+    (move! tmp file)))
+
+(defn now [] (str (.truncatedTo (Instant/now) java.time.temporal.ChronoUnit/SECONDS)))
+
+;; ------------------------------------------------------------ encoding
+
+(defn short-id
+  "The 8-digit id on the sleeve, longer if another disc already has it."
+  [config sha]
+  (or (first (for [n (range 8 65 4)
+                   :let [short (subs sha 0 n)
+                         info (io/file (dir config "videos") short "clips.json")]
+                   :when (or (not (.exists info))
+                             (= sha (:sha256 (try (read-json info) (catch Exception _ nil)))))]
+               short))
+      sha))
+
+(defn- parse-date [s]
+  (when-not (str/blank? s)
+    (try (OffsetDateTime/parse s)
+         (catch Exception _
+           (try (.atOffset (java.time.LocalDateTime/parse s) ZoneOffset/UTC)
+                (catch Exception _ nil))))))
+
+(defn process-disc!
+  "Encode the disc in inbox/<sha>, then mark it done and drop the image."
+  [config sha]
+  (let [in (io/file (dir config "inbox") sha)
+        meta (read-json (io/file in "disc.json"))
+        kind (or (:kind meta) "unknown")
+        raw? (.exists (io/file in "disc.bin"))
+        image-file (io/file in (if raw? "disc.bin" "disc.iso"))
+        _ (when (= kind "data-other")
+            (throw (ex-info "no video on this disc (kind data-other)" {})))
+        short (short-id config sha)
+        final (io/file (dir config "videos") short)
+        work (io/file (dir config "videos") (str short ".partial"))
+        [kind created clips]
+        (with-open [image (iso/open-image image-file raw?)]
+          (let [created (or (iso/created image) (parse-date (:volume_created meta)))
+                [kind recs] (disc/recordings in kind image)]
+            (when (empty? recs)
+              (throw (ex-info (str "found no recordings on this " kind " disc") {})))
+            (delete-tree! work)
+            (.mkdirs work)
+            [kind created
+             (vec (for [[n rec] (map-indexed (fn [i r] [(inc i) r]) recs)]
+                    (let [fname (format "%s-%02d.mp4" short n)
+                          out (io/file work fname)
+                          title (if (> (count recs) 1)
+                                  (format "Disc %s, part %d" (subs sha 0 8) n)
+                                  (str "Disc " (subs sha 0 8)))
+                          _ (log/info (str short ": encoding " (:name rec) " as " fname))
+                          t0 (System/nanoTime)
+                          warnings (encode/encode! config image rec out title created)
+                          secs (quot (- (System/nanoTime) t0) 1000000000)]
+                      (log/info (str short ": " fname " done in " secs "s"))
+                      {:file fname
+                       :source (:name rec)
+                       :duration (encode/duration config out)
+                       :bytes (.length out)
+                       :encode_seconds secs
+                       :warnings (vec (take 10 warnings))})))]))]
+    (write-json! (io/file work "clips.json")
+                 {:sha256 sha
+                  :short_id short
+                  :kind kind
+                  :recorded (some-> created str)
+                  :date_source "disc volume creation date (when the disc was finalized)"
+                  :disc meta
+                  :clips clips
+                  :encoded (now)
+                  :encoder (select-keys config [:preset :crf :audio-bitrate])
+                  :immich nil})
+    (doseq [extra ["disc.json" "disc.map" "rip.log"]
+            :let [src (io/file in extra)]
+            :when (.exists src)]
+      (io/copy src (io/file work extra)))
+    (delete-tree! final)            ; an earlier run of the same disc
+    (move! work final)
+    ;; Done: the rippers and the ingest service now treat this disc as had.
+    (.createNewFile (io/file (dir config "done") sha))
+    (delete-tree! in)
+    (log/info (str short ": " (count clips) " clip(s) in " final))))
+
+(defn fail-disc! [config sha ^Throwable e]
+  (let [from (io/file (dir config "inbox") sha)
+        to (io/file (dir config "failed") sha)
+        msg (str (.getSimpleName (class e)) ": " (.getMessage e))]
+    (log/error (str (subs sha 0 8) ": failed: " msg))
+    (delete-tree! to)
+    (move! from to)
+    (spit (io/file to "error.txt") (str msg "\n"))))
+
+(def sha-re #"[0-9a-f]{64}")
+
+(defn encode-waiting! [config]
+  (let [waiting (->> (.listFiles (dir config "inbox"))
+                     (filter #(and (.isDirectory ^File %) (re-matches sha-re (.getName ^File %))))
+                     (sort-by #(.lastModified ^File %)))]
+    (doseq [^File d waiting
+            :let [sha (.getName d)]]
+      (if (.exists (io/file (dir config "done") sha))
+        (do (log/info (str (subs sha 0 8) ": already done; removing the copy"))
+            (delete-tree! d))
+        (try
+          (process-disc! config sha)
+          (catch Exception e
+            (.printStackTrace e)
+            (fail-disc! config sha e)))))))
+
+;; ------------------------------------------------------------ Immich
+
+(defn- uploaded-assets
+  "The assets already uploaded for a disc, as [{:file :id :status}].
+  Accepts the map-by-file form an earlier worker wrote."
+  [state]
+  (let [a (:assets state)]
+    (if (map? a)
+      (vec (for [[f v] a] (assoc v :file (name f))))
+      (vec a))))
+
+(defn upload-disc!
+  [config c ^File folder]
+  (let [info-file (io/file folder "clips.json")
+        info (read-json info-file)
+        state (or (:immich info) {})]
+    (when-not (:complete state)
+      (let [short (:short_id info)
+            created (or (parse-date (:recorded info))
+                        (OffsetDateTime/ofInstant (Instant/ofEpochMilli (.lastModified info-file))
+                                                  ZoneOffset/UTC))
+            clips (:clips info)
+            label (get-in info [:disc :label])
+            save! (fn [state] (write-json! info-file (assoc info :immich state)))
+            state (loop [state (assoc state :url (:immich-url config)
+                                      :assets (uploaded-assets state))
+                         [[n clip] & more] (map-indexed (fn [i c] [(inc i) c]) clips)]
+                    (cond
+                      (nil? clip) state
+
+                      (some #(= (:file clip) (:file %)) (:assets state))
+                      (recur state more)
+
+                      :else
+                      (let [_ (log/info (str short ": uploading " (:file clip) " to Immich"))
+                            ;; A second apart, in order, so the timeline
+                            ;; shows them as recorded.
+                            {:keys [id status]} (immich/upload! c (io/file folder (:file clip))
+                                                                (.plusSeconds created (dec n)))
+                            desc (str "Home video disc " short
+                                      (when (> (count clips) 1)
+                                        (str ", part " n " of " (count clips)))
+                                      (when-not (str/blank? label)
+                                        (str " (disc label: " label ")")))
+                            _ (immich/describe! c id desc)
+                            state (update state :assets conj {:file (:file clip) :id id :status status})]
+                        (save! state)
+                        (recur state more))))
+            state (if (:album_id state)
+                    state
+                    (let [s (assoc state :album_id
+                                   (immich/album!
+                                    c (str (:album-prefix config) short)
+                                    (str "Disc " short ", " (:kind info) ", dated "
+                                         (.toLocalDate created)
+                                         " (when the disc was finalized). Ripped from the family's"
+                                         " home video discs; write-up and transcript to follow.")))]
+                      (save! s)
+                      s))]
+        (immich/add-to-album! c (:album_id state) (map :id (:assets state)))
+        (save! (assoc state :complete true :uploaded (now)))
+        (log/info (str short ": in Immich, album " (:album-prefix config) short))))))
+
+(defn immich-client [config]
+  (when-not (str/blank? (:immich-url config))
+    (let [key (try (str/trim (slurp (:immich-key-file config)))
+                   (catch Exception _
+                     (log/warn (str "IMMICH_URL is set but " (:immich-key-file config)
+                                    " can't be read; not uploading"))
+                     nil))]
+      (when-not (str/blank? key)
+        (immich/client (:immich-url config) key)))))
+
+(defonce ^:private backoff (atom {:next 0 :delay 60000}))
+
+(defn upload-encoded!
+  "Upload every encoded disc not yet in Immich. When that fails (Immich or
+  the network down), wait longer each time, up to an hour; nothing is lost
+  meanwhile."
+  [config]
+  (when-let [c (immich-client config)]
+    (when (>= (System/currentTimeMillis) (:next @backoff))
+      (try
+        (doseq [^File d (sort-by #(.getName ^File %) (.listFiles (dir config "videos")))
+                :when (and (.isDirectory d)
+                           (not (str/ends-with? (.getName d) ".partial"))
+                           (.exists (io/file d "clips.json")))]
+          (upload-disc! config c d))
+        (reset! backoff {:next 0 :delay 60000})
+        (catch Exception e
+          (let [{:keys [delay]} @backoff]
+            (log/warn (str "Immich upload failed, retrying in " (quot delay 1000) "s: "
+                           (.getSimpleName (class e)) ": " (.getMessage e)))
+            (reset! backoff {:next (+ (System/currentTimeMillis) delay)
+                             :delay (min (* 2 delay) 3600000)})))))))
+
+;; ------------------------------------------------------------ the loop
+
+(defn run-once! [config]
+  (doseq [sub ["inbox" "done" "failed" "videos"]]
+    (.mkdirs (dir config sub)))
+  (encode-waiting! config)
+  (upload-encoded! config))
