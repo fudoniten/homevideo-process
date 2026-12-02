@@ -11,7 +11,9 @@
                         move it back to inbox/ to try again
 
   Each pass encodes every disc in the inbox, oldest first, then uploads
-  anything encoded and not yet in Immich. A disc's image is deleted once
+  anything encoded and not yet in Immich, then transcribes any clip that
+  has no transcript yet (<short id>-NN.srt beside the MP4). Uploading and
+  transcribing don't wait on each other: either service can be down. A disc's image is deleted once
   its clips are written: the original discs are the archive. The MP4s
   stay as a second copy of what is in Immich."
   (:require [clojure.data.json :as json]
@@ -21,7 +23,8 @@
             [homevideo.encode :as encode]
             [homevideo.immich :as immich]
             [homevideo.iso :as iso]
-            [homevideo.log :as log])
+            [homevideo.log :as log]
+            [homevideo.stt :as stt])
   (:import [java.io File]
            [java.nio.file Files StandardCopyOption]
            [java.time Instant OffsetDateTime ZoneOffset]))
@@ -230,28 +233,101 @@
       (when-not (str/blank? key)
         (immich/client (:immich-url config) key)))))
 
-(defonce ^:private backoff (atom {:next 0 :delay 60000}))
+(defonce ^:private backoffs (atom {}))
+
+(defn- with-backoff!
+  "Run `f` unless `stage` failed recently. When it fails (a service or the
+  network down), wait longer each time, from a minute up to an hour;
+  nothing is lost meanwhile."
+  [stage what f]
+  (let [{:keys [next delay] :or {next 0 delay 60000}} (get @backoffs stage)]
+    (when (>= (System/currentTimeMillis) next)
+      (try
+        (f)
+        (swap! backoffs dissoc stage)
+        (catch Exception e
+          (log/warn (str what " failed, retrying in " (quot delay 1000) "s: "
+                         (.getSimpleName (class e)) ": " (.getMessage e)))
+          (swap! backoffs assoc stage {:next (+ (System/currentTimeMillis) delay)
+                                       :delay (min (* 2 delay) 3600000)}))))))
+
+(defn- finished-discs
+  "videos/<short id>/ folders with a clips.json, by name."
+  [config]
+  (->> (.listFiles (dir config "videos"))
+       (filter (fn [^File d]
+                 (and (.isDirectory d)
+                      (not (str/ends-with? (.getName d) ".partial"))
+                      (.exists (io/file d "clips.json")))))
+       (sort-by #(.getName ^File %))))
 
 (defn upload-encoded!
-  "Upload every encoded disc not yet in Immich. When that fails (Immich or
-  the network down), wait longer each time, up to an hour; nothing is lost
-  meanwhile."
+  "Upload every encoded disc not yet in Immich."
   [config]
   (when-let [c (immich-client config)]
-    (when (>= (System/currentTimeMillis) (:next @backoff))
-      (try
-        (doseq [^File d (sort-by #(.getName ^File %) (.listFiles (dir config "videos")))
-                :when (and (.isDirectory d)
-                           (not (str/ends-with? (.getName d) ".partial"))
-                           (.exists (io/file d "clips.json")))]
-          (upload-disc! config c d))
-        (reset! backoff {:next 0 :delay 60000})
-        (catch Exception e
-          (let [{:keys [delay]} @backoff]
-            (log/warn (str "Immich upload failed, retrying in " (quot delay 1000) "s: "
-                           (.getSimpleName (class e)) ": " (.getMessage e)))
-            (reset! backoff {:next (+ (System/currentTimeMillis) delay)
-                             :delay (min (* 2 delay) 3600000)})))))))
+    (with-backoff! :immich "Immich upload"
+      #(doseq [d (finished-discs config)]
+         (upload-disc! config c d)))))
+
+;; ------------------------------------------------------------ transcripts
+
+(defn transcribe-clip!
+  "The :transcript entry for one clip, writing <clip>.srt beside it."
+  [config c ^File folder clip]
+  (let [mp4 (io/file folder (:file clip))
+        base (str/replace (:file clip) #"\.mp4$" "")
+        audio (File/createTempFile (str base "-") ".flac")]
+    (try
+      (if (= :no-audio (stt/extract-audio! config mp4 audio))
+        {:none "no audio track" :at (now)}
+        (let [t0 (System/nanoTime)
+              {:keys [model segments]} (stt/transcribe! c audio (:duration clip))
+              srt-name (str base ".srt")]
+          (when (seq segments)
+            (spit (io/file folder srt-name) (stt/srt segments) :encoding "UTF-8"))
+          {:service (:api c)
+           :model model
+           :srt (when (seq segments) srt-name)
+           :seconds (quot (- (System/nanoTime) t0) 1000000000)
+           :at (now)
+           :segments segments}))
+      (finally (.delete audio)))))
+
+(defn transcribe-disc!
+  "Transcribe each clip of the disc in `folder` that has no transcript
+  yet, saving clips.json after each one."
+  [config c ^File folder]
+  (let [info-file (io/file folder "clips.json")]
+    (doseq [i (range (count (:clips (read-json info-file))))]
+      ;; Read it again each time: the upload stage writes it too.
+      (let [info (read-json info-file)
+            clip (get-in info [:clips i])]
+        (when-not (:transcript clip)
+          (log/info (str (:short_id info) ": transcribing " (:file clip)))
+          (let [t (try (transcribe-clip! config c folder clip)
+                       (catch clojure.lang.ExceptionInfo e
+                         ;; The service refused this clip (a 4xx), or
+                         ;; ffmpeg couldn't read its sound: note it and go
+                         ;; on. Anything else is the service or the
+                         ;; network, and waits for the backoff.
+                         (if (or (some-> (ex-data e) :status (< 500))
+                                 (= ::stt/ffmpeg-failed (:type (ex-data e))))
+                           {:error (.getMessage e) :at (now)}
+                           (throw e))))]
+            (write-json! info-file (assoc-in (read-json info-file) [:clips i :transcript] t))
+            (log/info (str (:short_id info) ": " (:file clip) ": "
+                           (cond (:error t) (str "refused: " (:error t))
+                                 (:none t) (:none t)
+                                 :else (str (count (:segments t)) " segment(s) in "
+                                            (:seconds t) "s"))))))))))
+
+(defn transcribe-encoded!
+  "Transcribe every clip that has no transcript yet."
+  [config]
+  (when-let [c (stt/client config)]
+    (with-backoff! :stt "Transcription"
+      #(doseq [d (finished-discs config)]
+         (transcribe-disc! config c d)))))
 
 ;; ------------------------------------------------------------ the loop
 
@@ -259,4 +335,5 @@
   (doseq [sub ["inbox" "done" "failed" "videos"]]
     (.mkdirs (dir config sub)))
   (encode-waiting! config)
-  (upload-encoded! config))
+  (upload-encoded! config)
+  (transcribe-encoded! config))

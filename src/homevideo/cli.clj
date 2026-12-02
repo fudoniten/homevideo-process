@@ -23,7 +23,11 @@
    :ffprobe (env "FFPROBE" "ffprobe")
    :immich-url (env "IMMICH_URL" "")
    :immich-key-file (env "IMMICH_API_KEY_FILE" "/secrets/api-key")
-   :album-prefix (env "IMMICH_ALBUM_PREFIX" "Home video ")})
+   :album-prefix (env "IMMICH_ALBUM_PREFIX" "Home video ")
+   :stt-url (env "STT_URL" "")
+   :stt-api (env "STT_API" "wu-asr")
+   :stt-model (env "STT_MODEL" "")
+   :stt-language (env "STT_LANGUAGE" "")})
 
 (def cli-options
   [["-r" "--root DIR" "The share's homevideo folder (HOMEVIDEO_ROOT)"]
@@ -39,7 +43,9 @@
       (:help options) (do (println summary) (System/exit 0)))
     (log/info (str "homevideo-process watching " (:root config) "/inbox"
                    (when-not (str/blank? (:immich-url config))
-                     (str ", uploading to " (:immich-url config)))))
+                     (str ", uploading to " (:immich-url config)))
+                   (when-not (str/blank? (:stt-url config))
+                     (str ", transcribing with " (:stt-api config) " at " (:stt-url config)))))
     (loop []
       (try
         (worker/run-once! config)
