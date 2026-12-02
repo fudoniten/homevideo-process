@@ -14,10 +14,11 @@ The pipeline:
    encodes each one to H.264/AAC MP4. It writes the clips to
    `homevideo/videos/<short id>/`, marks the disc `done/<sha256>` and
    deletes the image. Then it uploads the clips to Immich, in one album per
-   disc.
+   disc, and transcribes each clip with the speech-to-text service.
+   Uploading and transcribing don't wait on each other.
 
-Next: transcription (Mandarin plus Hangzhouhua/Xiaoshanhua) and an
-LLM-written title and summary for each disc.
+Next: an LLM-written title and summary for each clip and disc, from the
+transcripts and a few frames.
 
 ## On the share
 
@@ -25,15 +26,35 @@ LLM-written title and summary for each disc.
 homevideo/
   inbox/<sha256>/      disc copies waiting: disc.iso (or disc.bin + disc.cue),
                        disc.json (kind, label, ...), disc.map, rip.log
-  videos/<short id>/   <short id>-NN.mp4 per recording, clips.json, disc.json
+  videos/<short id>/   <short id>-NN.mp4 per recording, <short id>-NN.srt
+                       (its transcript), clips.json, disc.json
   done/<sha256>        empty: the disc is finished; rippers won't send it again
   failed/<sha256>/     a disc that couldn't be read, with error.txt
                        (move it back to inbox/ to retry)
 ```
 
 `clips.json` records what each clip came from, its duration, ffmpeg's
-warnings for a damaged disc, and what was uploaded to Immich. Uploads
-resume from it after a restart, and nothing is sent twice.
+warnings for a damaged disc, what was uploaded to Immich, and each clip's
+transcript (timed segments, the service and model). Uploads and
+transcription resume from it after a restart, and nothing is sent twice.
+To transcribe a clip again (say, with a better model), delete its
+`transcript` entry.
+
+## Transcription
+
+Each clip's sound goes to the STT service as 16 kHz mono FLAC,
+loudness-normalised. Two kinds of service work, set by `STT_API`:
+
+- `wu-asr`: the FunASR server in thecitadel-infra
+  `apps/speech-to-text` (`POST /transcribe`, `segments=true`).
+  Fun-ASR-Nano follows Wu dialect; Whisper doesn't.
+- `openai`: anything with OpenAI's `POST /v1/audio/transcriptions`, such
+  as the Whisper server (`whisper-http.speech-to-text:10301`). Language
+  defaults to `zh`.
+
+When the service is down, transcription waits and retries (a minute,
+doubling up to an hour). A clip the service refuses, or with no sound, is
+noted in `clips.json` and skipped.
 
 ## What a recording is
 
@@ -68,6 +89,10 @@ Read from the environment; the Deployment in thecitadel-infra sets these.
 | `IMMICH_URL`          | unset: no upload   | `https://immich.sea.fudo.dev`     |
 | `IMMICH_API_KEY_FILE` | `/secrets/api-key` | read on every pass                |
 | `IMMICH_ALBUM_PREFIX` | `Home video `      | album name before the short id    |
+| `STT_URL`             | unset: no transcripts | `http://wu-asr.speech-to-text:8000` |
+| `STT_API`             | `wu-asr`           | or `openai`                       |
+| `STT_MODEL`           | the service's      | `nano`, `sensevoice`, `large-v3`  |
+| `STT_LANGUAGE`        | the service's (`zh` for openai) |                      |
 
 The Immich API key needs `asset.upload`, `asset.update`, `album.create`,
 `album.read` and `albumAsset.create`. Create it under the account that
