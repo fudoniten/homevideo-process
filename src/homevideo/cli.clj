@@ -69,13 +69,23 @@
     ;; A new start is usually a new version: give failed discs another go.
     (try (worker/retry-failed! config)
          (catch Exception e (log/error (str "retrying failed discs: " (.getMessage e)))))
-    (loop []
-      (try
-        (worker/run-once! config)
-        (catch Exception e
-          (log/error (str "pass failed: " (.getMessage e)))
-          (.printStackTrace e)))
-      (when-not (:once options)
-        (Thread/sleep (* 1000 (:poll-seconds config)))
-        (recur)))
+    (if (:once options)
+      (worker/run-once! config)
+      (do (worker/make-dirs! config)
+          (->> (for [[stage-name stage-fn] worker/stages]
+                 (doto (Thread.
+                        ^Runnable
+                        (fn []
+                          (loop []
+                            (try
+                              (stage-fn config)
+                              (catch Throwable e
+                                (log/error (str stage-name " pass failed: " (.getMessage e)))
+                                (.printStackTrace e)))
+                            (Thread/sleep (* 1000 (:poll-seconds config)))
+                            (recur)))
+                        (str "homevideo-" stage-name))
+                   (.start)))
+               doall
+               (run! #(.join ^Thread %)))))
     (shutdown-agents)))
