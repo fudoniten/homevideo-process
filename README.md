@@ -110,11 +110,18 @@ Read from the environment; the Deployment in thecitadel-infra sets these.
 | `IMMICH_TAG`          | `home-video`       | the tag on every clip             |
 | `UPLOAD_HOURS`        | unset: any time    | e.g. `0-7`: uploads start only from midnight to 7 AM (can wrap, `22-6`) |
 | `UPLOAD_TZ`           | `UTC`              | the time zone for `UPLOAD_HOURS`, e.g. `America/Los_Angeles` |
+| `SETTINGS_DIR`        | `/config`          | files `upload-hours` and `upload-tz` here override the two above, re-read as it runs |
 | `FAILED_RETRIES`      | `3`                | attempts per disc before it stays in `failed/` |
 | `STT_URL`             | unset: no transcripts | `http://wu-asr.speech-to-text:8000` |
 | `STT_API`             | `wu-asr`           | or `openai`                       |
 | `STT_MODEL`           | the service's      | `nano`, `sensevoice`, `large-v3`  |
 | `STT_LANGUAGE`        | the service's (`zh` for openai) |                      |
+
+Upload hours can change without a restart: the Deployment mounts the
+`homevideo-worker-settings` ConfigMap at `/config`, and the worker reads
+`upload-hours` and `upload-tz` from there before each upload. The kubelet
+updates the files within a minute or so of a `kubectl edit`. A value that
+doesn't parse holds uploads back, with a warning in the log.
 
 The Immich API key needs `asset.upload`, `asset.update`, `album.create`,
 `album.read` and `albumAsset.create`, plus `tag.create` and `tag.asset` for

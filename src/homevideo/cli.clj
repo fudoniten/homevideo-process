@@ -30,6 +30,9 @@
    :tag (env "IMMICH_TAG" "home-video")
    :upload-hours (env "UPLOAD_HOURS" "")
    :upload-tz (env "UPLOAD_TZ" "UTC")
+   ;; Files here (a mounted ConfigMap) override upload-hours and upload-tz
+   ;; and are re-read as the worker runs.
+   :settings-dir (env "SETTINGS_DIR" "/config")
    :failed-retries (parse-long (env "FAILED_RETRIES" "3"))
    :stt-url (env "STT_URL" "")
    :stt-api (env "STT_API" "wu-asr")

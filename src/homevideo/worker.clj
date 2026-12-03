@@ -236,19 +236,38 @@
 
 (defonce ^:private window-state (atom nil))
 
+(defn setting
+  "A setting that can change while the worker runs: the file `name` in
+  :settings-dir (a mounted ConfigMap, which the kubelet updates in place)
+  if it exists, else the value from the environment at start."
+  [config k name]
+  (let [f (io/file (:settings-dir config) name)]
+    (or (when (.isFile f)
+          (try (str/trim (slurp f)) (catch Exception _ nil)))
+        (get config k))))
+
 (defn upload-allowed?
-  "Whether uploads may start now: always, unless UPLOAD_HOURS sets a
-  window (in UPLOAD_TZ). Logs when that changes."
+  "Whether uploads may start now: always, unless upload-hours sets a
+  window (in upload-tz). Read on every call, so editing the ConfigMap
+  takes effect without a restart. A setting that doesn't parse holds
+  uploads back rather than letting them run at the wrong time. Logs when
+  any of that changes."
   [config]
-  (let [window (parse-hours (:upload-hours config))
-        allowed (or (nil? window)
-                    (in-window? window (.getHour (java.time.ZonedDateTime/now
-                                                  (java.time.ZoneId/of (:upload-tz config))))))]
-    (when (and window (not= allowed @window-state))
-      (reset! window-state allowed)
-      (log/info (str (if allowed "inside" "outside") " upload hours ("
-                     (:upload-hours config) " " (:upload-tz config) ")"
-                     (when-not allowed "; uploads wait until then"))))
+  (let [hours (setting config :upload-hours "upload-hours")
+        tz (setting config :upload-tz "upload-tz")
+        [allowed why] (try
+                        (let [window (parse-hours hours)
+                              zone (java.time.ZoneId/of (if (str/blank? tz) "UTC" tz))]
+                          (if (nil? window)
+                            [true nil]
+                            (if (in-window? window (.getHour (java.time.ZonedDateTime/now zone)))
+                              [true (str "inside upload hours (" hours " " zone ")")]
+                              [false (str "outside upload hours (" hours " " zone "); uploads wait until then")])))
+                        (catch Exception e
+                          [false (str "upload hours setting is invalid, holding uploads: " (.getMessage e))]))]
+    (when (not= [allowed why] @window-state)
+      (reset! window-state [allowed why])
+      (when why ((if allowed log/info log/warn) why)))
     allowed))
 
 (defn- forbidden? [e]
