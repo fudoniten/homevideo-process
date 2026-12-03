@@ -215,6 +215,61 @@
       (vec (for [[f v] a] (assoc v :file (name f))))
       (vec a))))
 
+(defn parse-hours
+  "\"0-7\" as [0 7]: from the start of hour 0 to the start of hour 7. A
+  window can wrap past midnight (\"22-6\"). Blank means no window."
+  [s]
+  (when-not (str/blank? s)
+    (let [[_ a b] (or (re-matches #"\s*(\d{1,2})\s*-\s*(\d{1,2})\s*" s)
+                      (throw (ex-info (str "UPLOAD_HOURS should look like 0-7, not " s) {})))
+          [a b] [(parse-long a) (parse-long b)]]
+      (when-not (and (<= 0 a 24) (<= 0 b 24) (not= a b))
+        (throw (ex-info (str "UPLOAD_HOURS out of range: " s) {})))
+      [a b])))
+
+(defn in-window?
+  "Whether `hour` (0-23) is inside the window [start end)."
+  [[start end] hour]
+  (if (< start end)
+    (and (>= hour start) (< hour end))
+    (or (>= hour start) (< hour end))))
+
+(defonce ^:private window-state (atom nil))
+
+(defn setting
+  "A setting that can change while the worker runs: the file `name` in
+  :settings-dir (a mounted ConfigMap, which the kubelet updates in place)
+  if it exists, else the value from the environment at start."
+  [config k name]
+  (let [f (io/file (:settings-dir config) name)]
+    (or (when (.isFile f)
+          (try (str/trim (slurp f)) (catch Exception _ nil)))
+        (get config k))))
+
+(defn upload-allowed?
+  "Whether uploads may start now: always, unless upload-hours sets a
+  window (in upload-tz). Read on every call, so editing the ConfigMap
+  takes effect without a restart. A setting that doesn't parse holds
+  uploads back rather than letting them run at the wrong time. Logs when
+  any of that changes."
+  [config]
+  (let [hours (setting config :upload-hours "upload-hours")
+        tz (setting config :upload-tz "upload-tz")
+        [allowed why] (try
+                        (let [window (parse-hours hours)
+                              zone (java.time.ZoneId/of (if (str/blank? tz) "UTC" tz))]
+                          (if (nil? window)
+                            [true nil]
+                            (if (in-window? window (.getHour (java.time.ZonedDateTime/now zone)))
+                              [true (str "inside upload hours (" hours " " zone ")")]
+                              [false (str "outside upload hours (" hours " " zone "); uploads wait until then")])))
+                        (catch Exception e
+                          [false (str "upload hours setting is invalid, holding uploads: " (.getMessage e))]))]
+    (when (not= [allowed why] @window-state)
+      (reset! window-state [allowed why])
+      (when why ((if allowed log/info log/warn) why)))
+    allowed))
+
 (defn- forbidden? [e]
   (= 403 (:status (ex-data e))))
 
@@ -303,6 +358,11 @@
 
         (some #(= (:file clip) (:file %)) (:assets state))
         (recur state more)
+
+        ;; Checked before each clip: one that starts just before the
+        ;; window closes still finishes.
+        (not (upload-allowed? config))
+        nil
 
         :else
         (let [_ (log/info (str short ": uploading " (:file clip) " to Immich"))
