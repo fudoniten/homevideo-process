@@ -108,6 +108,8 @@ Read from the environment; the Deployment in thecitadel-infra sets these.
 | `IMMICH_ALBUM_PREFIX` | `Home video `      | album name before the short id    |
 | `IMMICH_ALBUM`        | `Home videos`      | the album every clip goes in      |
 | `IMMICH_TAG`          | `home-video`       | the tag on every clip             |
+| `UPLOAD_HOURS`        | unset: any time    | e.g. `0-7`: uploads start only from midnight to 7 AM (can wrap, `22-6`) |
+| `UPLOAD_TZ`           | `UTC`              | the time zone for `UPLOAD_HOURS`, e.g. `America/Los_Angeles` |
 | `FAILED_RETRIES`      | `3`                | attempts per disc before it stays in `failed/` |
 | `STT_URL`             | unset: no transcripts | `http://wu-asr.speech-to-text:8000` |
 | `STT_API`             | `wu-asr`           | or `openai`                       |

@@ -28,6 +28,8 @@
    :album-prefix (env "IMMICH_ALBUM_PREFIX" "Home video ")
    :common-album (env "IMMICH_ALBUM" "Home videos")
    :tag (env "IMMICH_TAG" "home-video")
+   :upload-hours (env "UPLOAD_HOURS" "")
+   :upload-tz (env "UPLOAD_TZ" "UTC")
    :failed-retries (parse-long (env "FAILED_RETRIES" "3"))
    :stt-url (env "STT_URL" "")
    :stt-api (env "STT_API" "wu-asr")

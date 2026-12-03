@@ -215,6 +215,42 @@
       (vec (for [[f v] a] (assoc v :file (name f))))
       (vec a))))
 
+(defn parse-hours
+  "\"0-7\" as [0 7]: from the start of hour 0 to the start of hour 7. A
+  window can wrap past midnight (\"22-6\"). Blank means no window."
+  [s]
+  (when-not (str/blank? s)
+    (let [[_ a b] (or (re-matches #"\s*(\d{1,2})\s*-\s*(\d{1,2})\s*" s)
+                      (throw (ex-info (str "UPLOAD_HOURS should look like 0-7, not " s) {})))
+          [a b] [(parse-long a) (parse-long b)]]
+      (when-not (and (<= 0 a 24) (<= 0 b 24) (not= a b))
+        (throw (ex-info (str "UPLOAD_HOURS out of range: " s) {})))
+      [a b])))
+
+(defn in-window?
+  "Whether `hour` (0-23) is inside the window [start end)."
+  [[start end] hour]
+  (if (< start end)
+    (and (>= hour start) (< hour end))
+    (or (>= hour start) (< hour end))))
+
+(defonce ^:private window-state (atom nil))
+
+(defn upload-allowed?
+  "Whether uploads may start now: always, unless UPLOAD_HOURS sets a
+  window (in UPLOAD_TZ). Logs when that changes."
+  [config]
+  (let [window (parse-hours (:upload-hours config))
+        allowed (or (nil? window)
+                    (in-window? window (.getHour (java.time.ZonedDateTime/now
+                                                  (java.time.ZoneId/of (:upload-tz config))))))]
+    (when (and window (not= allowed @window-state))
+      (reset! window-state allowed)
+      (log/info (str (if allowed "inside" "outside") " upload hours ("
+                     (:upload-hours config) " " (:upload-tz config) ")"
+                     (when-not allowed "; uploads wait until then"))))
+    allowed))
+
 (defn- forbidden? [e]
   (= 403 (:status (ex-data e))))
 
@@ -303,6 +339,11 @@
 
         (some #(= (:file clip) (:file %)) (:assets state))
         (recur state more)
+
+        ;; Checked before each clip: one that starts just before the
+        ;; window closes still finishes.
+        (not (upload-allowed? config))
+        nil
 
         :else
         (let [_ (log/info (str short ": uploading " (:file clip) " to Immich"))
