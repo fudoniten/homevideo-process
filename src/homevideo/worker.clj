@@ -14,10 +14,11 @@
                         attempts in all; moving one back by hand works
                         too
 
-  Each pass encodes every disc in the inbox, oldest first, then uploads
-  anything encoded and not yet in Immich, then transcribes any clip that
-  has no transcript yet (<short id>-NN.srt beside the MP4). Uploading and
-  transcribing don't wait on each other: either service can be down. A disc's image is deleted once
+  Three stages run side by side, each in its own loop: encoding every
+  disc in the inbox, oldest first; uploading anything encoded and not yet
+  in Immich; and transcribing any clip with no transcript yet (<short
+  id>-NN.srt beside the MP4). None waits on another, so a long encode
+  doesn't hold up the rest, and either service can be down. A disc's image is deleted once
   its clips are written: the original discs are the archive. The MP4s
   stay as a second copy of what is in Immich."
   (:require [clojure.data.json :as json]
@@ -54,6 +55,16 @@
   (let [tmp (io/file (.getParentFile file) (str "." (.getName file) ".tmp"))]
     (spit tmp (with-out-str (json/pprint data :escape-unicode false :escape-slash false)))
     (move! tmp file)))
+
+(defn update-info!
+  "Read `file` (a clips.json), apply `f`, write it back, with no other
+  stage's update in between: uploading and transcribing run side by side
+  and each writes its own part."
+  [^File file f]
+  (locking (.intern (.getCanonicalPath file))
+    (let [v (f (read-json file))]
+      (write-json! file v)
+      v)))
 
 (defn now [] (str (.truncatedTo (Instant/now) java.time.temporal.ChronoUnit/SECONDS)))
 
@@ -252,7 +263,7 @@
                                               ZoneOffset/UTC))
         clips (:clips info)
         label (get-in info [:disc :label])
-        save! (fn [state] (write-json! info-file (assoc info :immich state)))
+        save! (fn [state] (update-info! info-file #(assoc % :immich state)))
         state (assoc (or (:immich info) {})
                      :url (:immich-url config)
                      :assets (uploaded-assets (:immich info)))
@@ -412,7 +423,7 @@
                                  (= ::stt/ffmpeg-failed (:type (ex-data e))))
                            {:error (.getMessage e) :at (now)}
                            (throw e))))]
-            (write-json! info-file (assoc-in (read-json info-file) [:clips i :transcript] t))
+            (update-info! info-file #(assoc-in % [:clips i :transcript] t))
             (log/info (str (:short_id info) ": " (:file clip) ": "
                            (cond (:error t) (str "refused: " (:error t))
                                  (:none t) (:none t)
@@ -429,9 +440,22 @@
 
 ;; ------------------------------------------------------------ the loop
 
-(defn run-once! [config]
+(defn make-dirs! [config]
   (doseq [sub ["inbox" "done" "failed" "videos"]]
-    (.mkdirs (dir config sub)))
+    (.mkdirs (dir config sub))))
+
+(defn run-once!
+  "Every stage once, in order: for --once."
+  [config]
+  (make-dirs! config)
   (encode-waiting! config)
   (upload-encoded! config)
   (transcribe-encoded! config))
+
+(def stages
+  "The stages the worker runs side by side, each in its own loop, so a
+  long encode doesn't hold up uploads or transcripts of discs already
+  done."
+  [["encode" encode-waiting!]
+   ["upload" upload-encoded!]
+   ["transcribe" transcribe-encoded!]])

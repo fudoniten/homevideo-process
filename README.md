@@ -17,7 +17,8 @@ The pipeline:
    in its disc's album ("Home video <short id>") and in one album for every
    disc ("Home videos"), with the tag `home-video`. The worker also
    transcribes each clip with the speech-to-text service.
-   Uploading and transcribing don't wait on each other.
+   Encoding, uploading and transcribing each run in their own loop, so
+   none waits on another.
 
 Next: an LLM-written title and summary for each clip and disc, from the
 transcripts and a few frames.
