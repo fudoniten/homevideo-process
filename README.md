@@ -31,8 +31,10 @@ homevideo/
   videos/<short id>/   <short id>-NN.mp4 per recording, <short id>-NN.srt
                        (its transcript), clips.json, disc.json
   done/<sha256>        empty: the disc is finished; rippers won't send it again
-  failed/<sha256>/     a disc that couldn't be read, with error.txt
-                       (move it back to inbox/ to retry)
+  failed/<sha256>/     a disc that couldn't be read, with error.txt and
+                       attempts; retried each time the worker starts, up
+                       to FAILED_RETRIES attempts (or move it back to
+                       inbox/ by hand)
 ```
 
 `clips.json` records what each clip came from, its duration, ffmpeg's
@@ -63,17 +65,26 @@ noted in `clips.json` and skipped.
 
 ## What a recording is
 
-The image is read in place with a small ISO 9660 reader
-(`homevideo.iso`), and each recording is streamed into ffmpeg's stdin, so
-nothing gets unpacked to disk.
+The image is read in place, and each recording is streamed into ffmpeg's
+stdin, so nothing gets unpacked to disk. There are two small filesystem
+readers:
+- `homevideo.iso` reads ISO 9660, which DVD-Video, VCD and most data
+  discs have.
+- `homevideo.udf` reads UDF, for discs with no ISO 9660 at all. AVCHD
+  camcorder DVDs are like that: UDF 2.50, usually with a metadata
+  partition, or a VAT if written a bit at a time.
+
+`--list IMAGE` prints what the worker sees on a disc image: the files
+with their extents, the date, the kind and the recordings. Use it to check
+a disc before moving it out of `failed/`.
 
 | disc kind    | one clip per                                             |
 |--------------|----------------------------------------------------------|
 | `dvd-video`  | title set (`VIDEO_TS/VTS_nn_1..9.VOB`, in order)          |
 | `vcd`        | MPEG track from track 2 on, read as raw Mode 2 Form 2 sectors |
-| `avchd`      | `BDMV/STREAM/*.MTS`                                      |
+| `avchd`      | `BDMV/STREAM/*.MTS` or `*.M2TS`, on ISO 9660 or UDF      |
 | `data-video` | video file anywhere on the disc                          |
-| `unknown`    | worked out from the files on the disc                    |
+| `unknown`, `data-other` | worked out from the files on the disc         |
 
 Clips are dated from the disc's volume creation time (when the disc was
 finalized), with the disc's own UTC offset. That's the best date a disc
@@ -96,6 +107,7 @@ Read from the environment; the Deployment in thecitadel-infra sets these.
 | `IMMICH_ALBUM_PREFIX` | `Home video `      | album name before the short id    |
 | `IMMICH_ALBUM`        | `Home videos`      | the album every clip goes in      |
 | `IMMICH_TAG`          | `home-video`       | the tag on every clip             |
+| `FAILED_RETRIES`      | `3`                | attempts per disc before it stays in `failed/` |
 | `STT_URL`             | unset: no transcripts | `http://wu-asr.speech-to-text:8000` |
 | `STT_API`             | `wu-asr`           | or `openai`                       |
 | `STT_MODEL`           | the service's      | `nano`, `sensevoice`, `large-v3`  |

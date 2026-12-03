@@ -5,6 +5,8 @@
   command-line flags for running it by hand."
   (:require [clojure.string :as str]
             [clojure.tools.cli :as cli]
+            [homevideo.disc :as disc]
+            [homevideo.iso :as iso]
             [homevideo.log :as log]
             [homevideo.worker :as worker])
   (:gen-class))
@@ -26,6 +28,7 @@
    :album-prefix (env "IMMICH_ALBUM_PREFIX" "Home video ")
    :common-album (env "IMMICH_ALBUM" "Home videos")
    :tag (env "IMMICH_TAG" "home-video")
+   :failed-retries (parse-long (env "FAILED_RETRIES" "3"))
    :stt-url (env "STT_URL" "")
    :stt-api (env "STT_API" "wu-asr")
    :stt-model (env "STT_MODEL" "")
@@ -34,6 +37,7 @@
 (def cli-options
   [["-r" "--root DIR" "The share's homevideo folder (HOMEVIDEO_ROOT)"]
    ["-o" "--once" "One pass, then exit"]
+   ["-l" "--list IMAGE" "Print the files on a disc image (ISO 9660 or UDF) and its date, then exit"]
    ["-h" "--help"]])
 
 (defn -main [& args]
@@ -42,12 +46,29 @@
                  (:root options) (assoc :root (:root options)))]
     (cond
       errors (do (println (str/join \newline errors)) (System/exit 1))
-      (:help options) (do (println summary) (System/exit 0)))
+      (:help options) (do (println summary) (System/exit 0))
+      (:list options)
+      (do (with-open [image (iso/open-image (:list options) false)]
+            (println "created:" (str (disc/created image)))
+            (doseq [[path extents] (sort-by key (disc/files image))]
+              (println (format "%14d  %s  %s" (iso/total-bytes extents) path
+                               (str/join " " (map (fn [[s n]] (str s "+" n)) extents)))))
+            (let [files (disc/files image)
+                  kind (disc/guess-kind files)
+                  [_ recs] (disc/recordings nil kind image)]
+              (println "kind:" kind)
+              (doseq [r recs]
+                (println "recording:" (:name r) (iso/total-bytes (:extents r)) "bytes"))))
+          (shutdown-agents)
+          (System/exit 0)))
     (log/info (str "homevideo-process watching " (:root config) "/inbox"
                    (when-not (str/blank? (:immich-url config))
                      (str ", uploading to " (:immich-url config)))
                    (when-not (str/blank? (:stt-url config))
                      (str ", transcribing with " (:stt-api config) " at " (:stt-url config)))))
+    ;; A new start is usually a new version: give failed discs another go.
+    (try (worker/retry-failed! config)
+         (catch Exception e (log/error (str "retrying failed discs: " (.getMessage e)))))
     (loop []
       (try
         (worker/run-once! config)

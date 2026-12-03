@@ -4,13 +4,18 @@
 
     dvd-video   one per title set: VIDEO_TS/VTS_nn_1..9.VOB, in order
     vcd         one per MPEG track, track 2 on, from the raw sectors
-    avchd       one per BDMV/STREAM/*.MTS
+    avchd       one per BDMV/STREAM/*.MTS or *.M2TS
     data-video  one per video file anywhere on the disc
+
+  A kind of unknown or data-other (the ripper's listing can't see inside a
+  UDF-only disc, so an AVCHD disc looks like data-other to it) is worked
+  out here from the files.
 
   A recording is {:name :extents :form2?}; see homevideo.iso/copy-extents."
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
-            [homevideo.iso :as iso]))
+            [homevideo.iso :as iso]
+            [homevideo.udf :as udf]))
 
 (def video-extensions
   #{"mpg" "mpeg" "m2v" "vob" "mts" "m2ts" "ts" "mp4" "m4v" "mov" "avi" "mod"
@@ -97,6 +102,23 @@
     (some #(str/includes? % "/BDMV/") (keys files)) "avchd"
     :else "data-video"))
 
+(defn files
+  "The disc's files: from its ISO 9660 filesystem, or from UDF when it has
+  no ISO 9660 one or that one is empty (AVCHD camcorder discs)."
+  [image]
+  (let [iso-files (when (iso/pvd image) (iso/files image))]
+    (cond
+      (seq iso-files) iso-files
+      (udf/udf? image) (udf/files image)
+      iso-files iso-files
+      :else (throw (ex-info "no ISO 9660 or UDF filesystem on this disc"
+                            {:type ::no-filesystem})))))
+
+(defn created
+  "When the disc was finalized, from whichever filesystem has a date."
+  [image]
+  (or (iso/created image) (when (udf/udf? image) (udf/created image))))
+
 (defn recordings
   "[kind recordings] for the disc in `dir`, open as `image`."
   [dir kind image]
@@ -104,8 +126,8 @@
     (let [bin (io/file dir "disc.bin")]
       [kind (vcd-recordings (cue-tracks (slurp (io/file dir "disc.cue")))
                             (quot (.length bin) iso/raw-sector))])
-    (let [files (iso/files image)
-          kind (if (= kind "unknown") (guess-kind files) kind)]
+    (let [files (files image)
+          kind (if (#{"unknown" "data-other"} kind) (guess-kind files) kind)]
       [kind (case kind
               "dvd-video" (dvd-recordings files)
               "avchd" (avchd-recordings files)

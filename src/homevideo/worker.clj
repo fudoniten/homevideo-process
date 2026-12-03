@@ -7,8 +7,12 @@
                         clips.json saying what each is and where it went
     done/<sha256>       empty: this disc is finished (the rippers and the
                         ingest service won't take it again)
-    failed/<sha256>/    a disc that couldn't be processed, with error.txt;
-                        move it back to inbox/ to try again
+    failed/<sha256>/    a disc that couldn't be processed, with error.txt
+                        and attempts. Each time the worker starts (a new
+                        version deployed, say) it moves these back to
+                        inbox/ for another go, up to FAILED_RETRIES
+                        attempts in all; moving one back by hand works
+                        too
 
   Each pass encodes every disc in the inbox, oldest first, then uploads
   anything encoded and not yet in Immich, then transcribes any clip that
@@ -81,14 +85,12 @@
         kind (or (:kind meta) "unknown")
         raw? (.exists (io/file in "disc.bin"))
         image-file (io/file in (if raw? "disc.bin" "disc.iso"))
-        _ (when (= kind "data-other")
-            (throw (ex-info "no video on this disc (kind data-other)" {})))
         short (short-id config sha)
         final (io/file (dir config "videos") short)
         work (io/file (dir config "videos") (str short ".partial"))
         [kind created clips]
         (with-open [image (iso/open-image image-file raw?)]
-          (let [created (or (iso/created image) (parse-date (:volume_created meta)))
+          (let [created (or (disc/created image) (parse-date (:volume_created meta)))
                 [kind recs] (disc/recordings in kind image)]
             (when (empty? recs)
               (throw (ex-info (str "found no recordings on this " kind " disc") {})))
@@ -134,14 +136,45 @@
     (delete-tree! in)
     (log/info (str short ": " (count clips) " clip(s) in " final))))
 
+(defn- attempts [^File disc-dir]
+  (let [f (io/file disc-dir "attempts")]
+    (or (when (.exists f) (parse-long (str/trim (slurp f)))) 0)))
+
 (defn fail-disc! [config sha ^Throwable e]
   (let [from (io/file (dir config "inbox") sha)
         to (io/file (dir config "failed") sha)
-        msg (str (.getSimpleName (class e)) ": " (.getMessage e))]
-    (log/error (str (subs sha 0 8) ": failed: " msg))
+        msg (str (.getSimpleName (class e)) ": " (.getMessage e))
+        n (inc (attempts from))]
+    (log/error (str (subs sha 0 8) ": failed (attempt " n "): " msg))
+    (spit (io/file from "attempts") (str n "\n"))
     (delete-tree! to)
     (move! from to)
     (spit (io/file to "error.txt") (str msg "\n"))))
+
+(defn retry-failed!
+  "Move failed discs back to the inbox for another go, unless one has had
+  `max-attempts` already. A disc that failed before attempts were counted
+  counts as one."
+  [config]
+  (.mkdirs (dir config "inbox"))
+  (doseq [^File d (.listFiles (dir config "failed"))
+          :when (and (.isDirectory d) (re-matches #"[0-9a-f]{64}" (.getName d)))
+          :let [sha (.getName d)
+                n (max 1 (attempts d))]]
+    (cond
+      (.exists (io/file (dir config "done") sha))
+      (log/info (str (subs sha 0 8) ": in failed/ but already done; leaving it"))
+
+      (>= n (:failed-retries config))
+      (log/info (str (subs sha 0 8) ": failed " n " time(s); not retrying (move it to inbox/ to try again)"))
+
+      (.exists (io/file (dir config "inbox") sha))
+      nil
+
+      :else
+      (do (spit (io/file d "attempts") (str n "\n"))
+          (move! d (io/file (dir config "inbox") sha))
+          (log/info (str (subs sha 0 8) ": retrying (failed " n " time(s) before)"))))))
 
 (def sha-re #"[0-9a-f]{64}")
 
