@@ -1,7 +1,8 @@
 (ns homevideo.immich
-  "Just enough of the Immich API (3.x) to upload a video, describe it and
-  put it in an album. The API key needs asset.upload, asset.update,
-  album.create, album.read and albumAsset.create. Authentik (OAuth) login
+  "Just enough of the Immich API (3.x) to upload a video, describe it, put
+  it in albums and tag it. The API key needs asset.upload, asset.update,
+  album.create, album.read and albumAsset.create; tagging also needs
+  tag.create and tag.asset. Authentik (OAuth) login
   on the server doesn't matter: API keys are Immich's own."
   (:require [clojure.data.json :as json]
             [clojure.java.io :as io]
@@ -95,7 +96,9 @@
                                 ["metadata" "[]"]]))
         boundary (str (UUID/randomUUID))
         req (-> (HttpRequest/newBuilder (URI/create (str url "/api/assets")))
-                (.timeout (Duration/ofMinutes 30))
+                ;; A long DVD title is a couple of GB, and Seattle is
+                ;; across the overlay network.
+                (.timeout (Duration/ofHours 6))
                 (.header "x-api-key" key)
                 (.header "Accept" "application/json")
                 (.header "x-immich-checksum" (sha1-hex f))
@@ -130,3 +133,14 @@
 
 (defn add-to-album! [c album-id asset-ids]
   (call c "PUT" (str "/albums/" album-id "/assets") {:ids (vec asset-ids)}))
+
+(defn tag!
+  "The id of the tag called `tag-name`, made if it doesn't exist. Needs
+  tag.create on the API key."
+  [c tag-name]
+  (:id (first (call c "PUT" "/tags" {:tags [tag-name]}))))
+
+(defn tag-assets!
+  "Needs tag.asset on the API key."
+  [c tag-id asset-ids]
+  (call c "PUT" (str "/tags/" tag-id "/assets") {:ids (vec asset-ids)}))

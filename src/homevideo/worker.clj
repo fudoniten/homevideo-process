@@ -171,57 +171,120 @@
       (vec (for [[f v] a] (assoc v :file (name f))))
       (vec a))))
 
+(defn- forbidden? [e]
+  (= 403 (:status (ex-data e))))
+
+(defonce ^:private warned (atom #{}))
+
+(defn- warn-once [k msg]
+  (when-not (@warned k)
+    (swap! warned conj k)
+    (log/warn msg)))
+
+(defn- shared-places
+  "The album every disc goes in and the tag on every clip, as
+  {:album {:name :id} :tag {:name :id}}; either is nil when not configured
+  or (the tag) when the API key may not make tags."
+  [config c]
+  {:album (when-not (str/blank? (:common-album config))
+            {:name (:common-album config)
+             :id (immich/album! c (:common-album config)
+                                "Every clip from the family's home video discs, one album per disc beside this.")})
+   :tag (when-not (str/blank? (:tag config))
+          (try {:name (:tag config) :id (immich/tag! c (:tag config))}
+               (catch clojure.lang.ExceptionInfo e
+                 (if (forbidden? e)
+                   (warn-once :tag (str "the Immich API key can't make tags (needs tag.create and"
+                                        " tag.asset); not tagging with " (:tag config)))
+                   (throw e))
+                 nil)))})
+
+(defn- file! [c short {:keys [album tag]} disc-album asset-ids]
+  (immich/add-to-album! c disc-album asset-ids)
+  (when album (immich/add-to-album! c (:id album) asset-ids))
+  (when tag
+    (try (immich/tag-assets! c (:id tag) asset-ids)
+         (catch clojure.lang.ExceptionInfo e
+           (if (forbidden? e)
+             (warn-once :tag-asset (str "the Immich API key can't tag assets (needs tag.asset)"))
+             (throw e))))))
+
 (defn upload-disc!
-  [config c ^File folder]
+  [config c shared ^File folder]
   (let [info-file (io/file folder "clips.json")
         info (read-json info-file)
-        state (or (:immich info) {})]
-    (when-not (:complete state)
-      (let [short (:short_id info)
-            created (or (parse-date (:recorded info))
-                        (OffsetDateTime/ofInstant (Instant/ofEpochMilli (.lastModified info-file))
-                                                  ZoneOffset/UTC))
-            clips (:clips info)
-            label (get-in info [:disc :label])
-            save! (fn [state] (write-json! info-file (assoc info :immich state)))
-            state (loop [state (assoc state :url (:immich-url config)
-                                      :assets (uploaded-assets state))
-                         [[n clip] & more] (map-indexed (fn [i c] [(inc i) c]) clips)]
-                    (cond
-                      (nil? clip) state
+        short (:short_id info)
+        created (or (parse-date (:recorded info))
+                    (OffsetDateTime/ofInstant (Instant/ofEpochMilli (.lastModified info-file))
+                                              ZoneOffset/UTC))
+        clips (:clips info)
+        label (get-in info [:disc :label])
+        save! (fn [state] (write-json! info-file (assoc info :immich state)))
+        state (assoc (or (:immich info) {})
+                     :url (:immich-url config)
+                     :assets (uploaded-assets (:immich info)))
+        ;; The disc's album first, so clips show up in it as they arrive.
+        state (if (:album_id state)
+                state
+                (let [album-name (str (:album-prefix config) short)
+                      s (assoc state :album_id
+                               (immich/album!
+                                c album-name
+                                (str "Disc " short ", " (:kind info) ", dated "
+                                     (.toLocalDate created)
+                                     " (when the disc was finalized). Ripped from the family's"
+                                     " home video discs; write-up and transcript to follow.")))]
+                  (log/info (str short ": album \"" album-name "\""))
+                  (save! s)
+                  s))
+        ;; Clips uploaded before the shared album or tag was set up (or
+        ;; renamed) go in now.
+        state (let [had (select-keys state [:shared_album :tag])
+                    want {:shared_album (get-in shared [:album :name])
+                          :tag (get-in shared [:tag :name])}]
+                (if (or (= had want) (empty? (:assets state)))
+                  state
+                  (do (file! c short shared (:album_id state) (map :id (:assets state)))
+                      (log/info (str short ": " (count (:assets state)) " clip(s) filed under"
+                                     (when (:shared_album want) (str " album \"" (:shared_album want) "\""))
+                                     (when (:tag want) (str " tag \"" (:tag want) "\""))))
+                      (doto (merge state want) save!))))]
+    (loop [state state
+           [[n clip] & more] (map-indexed (fn [i c] [(inc i) c]) clips)]
+      (cond
+        (nil? clip)
+        (when-not (:complete state)
+          (save! (assoc state :complete true :uploaded (now)))
+          (log/info (str short ": all " (count clips) " clip(s) in Immich")))
 
-                      (some #(= (:file clip) (:file %)) (:assets state))
-                      (recur state more)
+        (some #(= (:file clip) (:file %)) (:assets state))
+        (recur state more)
 
-                      :else
-                      (let [_ (log/info (str short ": uploading " (:file clip) " to Immich"))
-                            ;; A second apart, in order, so the timeline
-                            ;; shows them as recorded.
-                            {:keys [id status]} (immich/upload! c (io/file folder (:file clip))
-                                                                (.plusSeconds created (dec n)))
-                            desc (str "Home video disc " short
-                                      (when (> (count clips) 1)
-                                        (str ", part " n " of " (count clips)))
-                                      (when-not (str/blank? label)
-                                        (str " (disc label: " label ")")))
-                            _ (immich/describe! c id desc)
-                            state (update state :assets conj {:file (:file clip) :id id :status status})]
-                        (save! state)
-                        (recur state more))))
-            state (if (:album_id state)
-                    state
-                    (let [s (assoc state :album_id
-                                   (immich/album!
-                                    c (str (:album-prefix config) short)
-                                    (str "Disc " short ", " (:kind info) ", dated "
-                                         (.toLocalDate created)
-                                         " (when the disc was finalized). Ripped from the family's"
-                                         " home video discs; write-up and transcript to follow.")))]
-                      (save! s)
-                      s))]
-        (immich/add-to-album! c (:album_id state) (map :id (:assets state)))
-        (save! (assoc state :complete true :uploaded (now)))
-        (log/info (str short ": in Immich, album " (:album-prefix config) short))))))
+        :else
+        (let [_ (log/info (str short ": uploading " (:file clip) " to Immich"))
+              t0 (System/nanoTime)
+              ;; A second apart, in order, so the timeline shows them as
+              ;; recorded.
+              stamp (.plusSeconds created (dec n))
+              {:keys [id status]} (immich/upload! c (io/file folder (:file clip)) stamp)
+              desc (str "Home video disc " short
+                        (when (> (count clips) 1)
+                          (str ", part " n " of " (count clips)))
+                        (when-not (str/blank? label)
+                          (str " (disc label: " label ")")))
+              _ (immich/describe! c id desc)
+              _ (file! c short shared (:album_id state) [id])
+              state (-> state
+                        (update :assets conj {:file (:file clip) :id id :status status})
+                        (assoc :shared_album (get-in shared [:album :name])
+                               :tag (get-in shared [:tag :name])))]
+          (log/info (str short ": " (:file clip) " -> asset " id " (" status ", "
+                         (quot (- (System/nanoTime) t0) 1000000000) "s), dated " stamp
+                         ", description \"" desc "\", albums \"" (:album-prefix config) short "\""
+                         (when-let [a (get-in shared [:album :name])] (str " + \"" a "\""))
+                         (when-let [t (get-in shared [:tag :name])] (str ", tag \"" t "\""))))
+          (save! state)
+          (recur state more))))))
 
 (defn immich-client [config]
   (when-not (str/blank? (:immich-url config))
@@ -266,8 +329,10 @@
   [config]
   (when-let [c (immich-client config)]
     (with-backoff! :immich "Immich upload"
-      #(doseq [d (finished-discs config)]
-         (upload-disc! config c d)))))
+      #(let [discs (finished-discs config)
+             shared (when (seq discs) (shared-places config c))]
+         (doseq [d discs]
+           (upload-disc! config c shared d))))))
 
 ;; ------------------------------------------------------------ transcripts
 
