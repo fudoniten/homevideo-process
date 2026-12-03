@@ -13,8 +13,10 @@ The pipeline:
    disc it pulls the recordings out of the image, deinterlaces them and
    encodes each one to H.264/AAC MP4. It writes the clips to
    `homevideo/videos/<short id>/`, marks the disc `done/<sha256>` and
-   deletes the image. Then it uploads the clips to Immich, in one album per
-   disc, and transcribes each clip with the speech-to-text service.
+   deletes the image. Then it uploads the clips to Immich. Each clip goes
+   in its disc's album ("Home video <short id>") and in one album for every
+   disc ("Home videos"), with the tag `home-video`. The worker also
+   transcribes each clip with the speech-to-text service.
    Uploading and transcribing don't wait on each other.
 
 Next: an LLM-written title and summary for each clip and disc, from the
@@ -37,6 +39,9 @@ homevideo/
 warnings for a damaged disc, what was uploaded to Immich, and each clip's
 transcript (timed segments, the service and model). Uploads and
 transcription resume from it after a restart, and nothing is sent twice.
+The log has a line for each upload: the asset id, the date, the
+description, the albums and the tag. Clips are dated from the disc, so
+in Immich's timeline they sit at that date, not at today's.
 To transcribe a clip again (say, with a better model), delete its
 `transcript` entry.
 
@@ -89,13 +94,17 @@ Read from the environment; the Deployment in thecitadel-infra sets these.
 | `IMMICH_URL`          | unset: no upload   | `https://immich.sea.fudo.dev`     |
 | `IMMICH_API_KEY_FILE` | `/secrets/api-key` | read on every pass                |
 | `IMMICH_ALBUM_PREFIX` | `Home video `      | album name before the short id    |
+| `IMMICH_ALBUM`        | `Home videos`      | the album every clip goes in      |
+| `IMMICH_TAG`          | `home-video`       | the tag on every clip             |
 | `STT_URL`             | unset: no transcripts | `http://wu-asr.speech-to-text:8000` |
 | `STT_API`             | `wu-asr`           | or `openai`                       |
 | `STT_MODEL`           | the service's      | `nano`, `sensevoice`, `large-v3`  |
 | `STT_LANGUAGE`        | the service's (`zh` for openai) |                      |
 
 The Immich API key needs `asset.upload`, `asset.update`, `album.create`,
-`album.read` and `albumAsset.create`. Create it under the account that
+`album.read` and `albumAsset.create`, plus `tag.create` and `tag.asset` for
+the tag. Without those two, the worker logs a warning once and skips the
+tag. It tags the clips once the key allows it. Create it under the account that
 should own the videos.
 
 ## Building and deploying

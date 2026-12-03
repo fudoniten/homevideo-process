@@ -24,6 +24,8 @@
    :immich-url (env "IMMICH_URL" "")
    :immich-key-file (env "IMMICH_API_KEY_FILE" "/secrets/api-key")
    :album-prefix (env "IMMICH_ALBUM_PREFIX" "Home video ")
+   :common-album (env "IMMICH_ALBUM" "Home videos")
+   :tag (env "IMMICH_TAG" "home-video")
    :stt-url (env "STT_URL" "")
    :stt-api (env "STT_API" "wu-asr")
    :stt-model (env "STT_MODEL" "")
